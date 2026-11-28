@@ -46,7 +46,10 @@ type pending struct {
 	rfq     bool // for kSynth: also send ReadyForQuery with the current status
 }
 
-var errTerminate = errors.New("client terminated")
+var (
+	errTerminate    = errors.New("client terminated")
+	errShuttingDown = errors.New("session shutting down")
+)
 
 // Session is one client connection after login.
 //
@@ -85,6 +88,13 @@ type Session struct {
 	relayDone chan struct{}
 	poke      chan struct{}
 	lastUsed  time.Time
+
+	// gate bounds the requests of this client that wait for a server response.
+	gate *gate
+	// stage bounds the server responses buffered for a slow client. It is drained by writeLoop.
+	stage *stage
+	// writeDone closes when writeLoop exits.
+	writeDone chan struct{}
 }
 
 func (s *Session) run() error {
@@ -99,6 +109,17 @@ func (s *Session) run() error {
 		if err := s.handle(m); err != nil {
 			return err
 		}
+	}
+}
+
+// flushBackend flushes buffered writes to the attached server so in-flight requests can complete.
+// The gate calls this before it blocks, which breaks the buffered-pipeline deadlock.
+func (s *Session) flushBackend() {
+	s.mu.Lock()
+	c := s.backend
+	s.mu.Unlock()
+	if c != nil {
+		_ = c.Flush()
 	}
 }
 
@@ -122,8 +143,12 @@ func (s *Session) handle(m protocol.Message) error {
 			s.deferred = false
 			return s.writeClient(protocol.ReadyForQuery('I'))
 		}
+		if !s.gate.Acquire() {
+			return errShuttingDown
+		}
 		c, err := s.lockBackend()
 		if err != nil {
+			s.gate.Release()
 			return err
 		}
 		s.queue = append(s.queue, pending{kind: kSync})
@@ -131,7 +156,17 @@ func (s *Session) handle(m protocol.Message) error {
 		s.mu.Unlock()
 		return s.send(c, m)
 	case 'F':
-		return s.forward(m, pending{kind: kSync}, false)
+		if !s.gate.Acquire() {
+			return errShuttingDown
+		}
+		c, err := s.lockBackend()
+		if err != nil {
+			s.gate.Release()
+			return err
+		}
+		s.queue = append(s.queue, pending{kind: kSync})
+		s.mu.Unlock()
+		return s.send(c, m)
 	case 'H', 'd', 'c', 'f':
 		// Flush and COPY data only make sense while a request is in flight.
 		// The in-flight request keeps the server attached, so the write is safe.
@@ -151,10 +186,15 @@ func (s *Session) handle(m protocol.Message) error {
 	}
 }
 
-// forward sends m to the server and queues the expected response.
+// forward sends m to the server and queues the expected response. The gate slot is taken before
+// the session lock, so a client parked on the pipeline limit never blocks the relay.
 func (s *Session) forward(m protocol.Message, p pending, extended bool) error {
+	if !s.gate.Acquire() {
+		return errShuttingDown
+	}
 	c, err := s.lockBackend()
 	if err != nil {
+		s.gate.Release()
 		return err
 	}
 	s.queue = append(s.queue, p)
@@ -174,8 +214,12 @@ func (s *Session) handleQuery(m protocol.Message) error {
 		}
 	}
 	s.queries.Inc()
+	if !s.gate.Acquire() {
+		return errShuttingDown
+	}
 	c, err := s.lockBackend()
 	if err != nil {
+		s.gate.Release()
 		return err
 	}
 	s.queue = append(s.queue, pending{kind: kSync})
@@ -209,8 +253,12 @@ func (s *Session) handleParse(m protocol.Message) error {
 		s.deferred = true
 		return s.writeClient(protocol.Message{Type: '1'})
 	}
+	if !s.gate.Acquire() {
+		return errShuttingDown
+	}
 	c, err := s.lockBackend()
 	if err != nil {
+		s.gate.Release()
 		return err
 	}
 	s.inBatch = true
@@ -253,15 +301,44 @@ func (s *Session) handleBind(m protocol.Message) error {
 	if err != nil {
 		return s.fatal("08P01", "invalid Bind message")
 	}
-	c, err := s.lockBackend()
-	if err != nil {
-		return err
+	// Every entry queued below must already own a gate slot, and the gate is taken without the
+	// session lock so the relay can keep freeing slots. Decide the slot count under the lock,
+	// acquire outside it, then re-check; a detach can only reduce the needed work.
+	for {
+		s.mu.Lock()
+		slots := 1
+		if c := s.backend; c != nil {
+			if _, ok := c.Prepared[st.ServerName]; !ok {
+				slots = 2 // an injected swallowed Parse accompanies the Bind
+			}
+		} else {
+			slots = 2 // a fresh backend never has the statement yet
+		}
+		s.mu.Unlock()
+		if !s.gate.AcquireN(slots) {
+			return errShuttingDown
+		}
+		c, err := s.lockBackend()
+		if err != nil {
+			s.gate.ReleaseN(slots)
+			return err
+		}
+		out := s.ensurePreparedLocked(c, st)
+		got := 1
+		if out != nil {
+			got = 2
+		}
+		if got != slots {
+			// The attachment changed between the check and the acquire; release and retry once.
+			s.gate.ReleaseN(slots)
+			s.mu.Unlock()
+			continue
+		}
+		s.queue = append(s.queue, pending{kind: kBind})
+		s.inBatch = true
+		s.mu.Unlock()
+		return s.send(c, append(out, protocol.Message{Type: 'B', Body: body})...)
 	}
-	out := s.ensurePreparedLocked(c, st)
-	s.queue = append(s.queue, pending{kind: kBind})
-	s.inBatch = true
-	s.mu.Unlock()
-	return s.send(c, append(out, protocol.Message{Type: 'B', Body: body})...)
 }
 
 func (s *Session) handleDescribe(m protocol.Message) error {
@@ -273,15 +350,41 @@ func (s *Session) handleDescribe(m protocol.Message) error {
 	if !s.txMode || objType != 'S' || name == "" || st == nil {
 		return s.forward(m, pending{kind: kDescribe}, true)
 	}
-	c, err := s.lockBackend()
-	if err != nil {
-		return err
+	renamed := protocol.Message{Type: 'D', Body: prepared.RenameTarget('S', st.ServerName)}
+	for {
+		s.mu.Lock()
+		slots := 1
+		if c := s.backend; c != nil {
+			if _, ok := c.Prepared[st.ServerName]; !ok {
+				slots = 2
+			}
+		} else {
+			slots = 2
+		}
+		s.mu.Unlock()
+		if !s.gate.AcquireN(slots) {
+			return errShuttingDown
+		}
+		c, err := s.lockBackend()
+		if err != nil {
+			s.gate.ReleaseN(slots)
+			return err
+		}
+		out := s.ensurePreparedLocked(c, st)
+		got := 1
+		if out != nil {
+			got = 2
+		}
+		if got != slots {
+			s.gate.ReleaseN(slots)
+			s.mu.Unlock()
+			continue
+		}
+		s.queue = append(s.queue, pending{kind: kDescribe})
+		s.inBatch = true
+		s.mu.Unlock()
+		return s.send(c, append(out, renamed)...)
 	}
-	out := s.ensurePreparedLocked(c, st)
-	s.queue = append(s.queue, pending{kind: kDescribe})
-	s.inBatch = true
-	s.mu.Unlock()
-	return s.send(c, append(out, protocol.Message{Type: 'D', Body: prepared.RenameTarget('S', st.ServerName)})...)
 }
 
 func (s *Session) handleClose(m protocol.Message) error {
@@ -312,6 +415,9 @@ func (s *Session) handleClose(m protocol.Message) error {
 // reject answers a simple query with an error, without sending it to a server.
 func (s *Session) reject(code, text string) error {
 	resp := protocol.ErrorMessage("ERROR", code, text)
+	if !s.gate.Acquire() {
+		return errShuttingDown
+	}
 	s.mu.Lock()
 	if s.backend != nil {
 		s.queue = append(s.queue, pending{kind: kSynth, msgs: []protocol.Message{resp}, rfq: true})
@@ -319,20 +425,22 @@ func (s *Session) reject(code, text string) error {
 		s.wake()
 		return nil
 	}
+	s.gate.Release() // nothing is queued, so the slot is unused
 	done := s.relayDone
 	s.mu.Unlock()
 	<-done
-	// No relay runs now, so this goroutine can write to the client.
+	// No relay runs now, so no relay messages can be staged concurrently; the writer still owns
+	// the socket and keeps the response ordered after anything already staged.
 	s.mu.Lock()
 	status := s.txStatus
 	s.mu.Unlock()
-	if err := s.wr.WriteRaw(resp); err != nil {
-		return err
+	if !s.stage.Push(resp) {
+		return errShuttingDown
 	}
-	if err := s.wr.WriteRaw(protocol.ReadyForQuery(status)); err != nil {
-		return err
+	if !s.stage.Push(protocol.ReadyForQuery(status)) {
+		return errShuttingDown
 	}
-	return s.wr.Flush()
+	return nil
 }
 
 // detached reports if no server is attached and the client is outside a transaction.
@@ -348,15 +456,14 @@ func (s *Session) detached() bool {
 	return ok
 }
 
-// writeClient writes a response from the client goroutine. The caller must make sure that no relay runs.
+// writeClient stages a response that pgmux produced without a server (a detached Parse or Close).
+// The writer goroutine owns the client socket, so every client-facing write goes through the stage
+// to keep ordering and to avoid concurrent writes. It returns false if the session is closing.
 func (s *Session) writeClient(m protocol.Message) error {
-	if err := s.wr.WriteRaw(m); err != nil {
-		return err
+	if !s.stage.Push(m) {
+		return errShuttingDown
 	}
-	if s.rd.Buffered() > 0 {
-		return nil
-	}
-	return s.wr.Flush()
+	return nil
 }
 
 // fatal sends a FATAL error to the client and ends the session.
@@ -367,8 +474,9 @@ func (s *Session) fatal(code, text string) error {
 	if stop {
 		s.stopRelay()
 	}
-	_ = s.wr.WriteRaw(protocol.ErrorMessage("FATAL", code, text))
-	_ = s.wr.Flush()
+	// Stage the FATAL after everything already queued, then let the writer flush it and exit.
+	s.stage.CloseAfter(protocol.ErrorMessage("FATAL", code, text))
+	s.gate.Close()
 	return errors.New(text)
 }
 
@@ -395,8 +503,9 @@ func (s *Session) send(c *pool.Conn, msgs ...protocol.Message) error {
 	return nil
 }
 
-// lockBackend returns the attached server and holds s.mu. It acquires a server first if none is attached.
-// The caller must queue a request or set inBatch before it unlocks, so that the relay cannot release the server.
+// lockBackend returns the attached server and holds s.mu. It acquires a server first if none is
+// attached. The caller must already hold every gate slot for the requests it will queue and must
+// queue them before unlocking, so the relay cannot release the server out from under the request.
 func (s *Session) lockBackend() (*pool.Conn, error) {
 	s.mu.Lock()
 	if s.backend != nil {
@@ -404,7 +513,7 @@ func (s *Session) lockBackend() (*pool.Conn, error) {
 	}
 	done := s.relayDone
 	s.mu.Unlock()
-	// The previous relay can still be writing to the client. Wait for it, to keep responses in order.
+	// The previous relay can still be draining the stage. Wait for it, to keep responses in order.
 	<-done
 	c, err := s.pool.Acquire(s.ctx)
 	if err != nil {
@@ -418,7 +527,17 @@ func (s *Session) lockBackend() (*pool.Conn, error) {
 	s.mu.Lock()
 	s.backend = c
 	s.queue = s.queue[:0]
-	s.syncParamsLocked(c)
+	// Parameter sync queues a swallowed request. Its gate slot must be taken before the relay can
+	// process it. Acquiring here is safe: a fresh attachment has an empty queue, so every slot is
+	// free and this cannot block.
+	if injected := s.syncParamsLocked(c); injected > 0 {
+		if !s.gate.AcquireN(injected) {
+			s.backend = nil
+			s.mu.Unlock()
+			s.pool.Destroy(c)
+			return nil, errShuttingDown
+		}
+	}
 	s.relayStop = make(chan struct{})
 	s.relayDone = make(chan struct{})
 	go s.relay(c, s.relayStop, s.relayDone)
@@ -428,7 +547,8 @@ func (s *Session) lockBackend() (*pool.Conn, error) {
 var paramNameRe = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_.]*$`)
 
 // syncParamsLocked queues SET commands so that the server parameters match what the client expects.
-func (s *Session) syncParamsLocked(c *pool.Conn) {
+// It returns the number of queued requests (zero or one swallowed Sync).
+func (s *Session) syncParamsLocked(c *pool.Conn) int {
 	var sets []string
 	names := make([]string, 0, len(s.params))
 	for name := range s.params {
@@ -448,10 +568,11 @@ func (s *Session) syncParamsLocked(c *pool.Conn) {
 		c.SetParam(name, want)
 	}
 	if len(sets) == 0 {
-		return
+		return 0
 	}
 	_ = c.WriteRaw(protocol.MustEncode(&pgproto3.Query{String: strings.Join(sets, "; ")}))
 	s.queue = append(s.queue, pending{kind: kSync, swallow: true})
+	return 1
 }
 
 func quoteLiteral(v string) string {
@@ -462,60 +583,62 @@ func quoteLiteral(v string) string {
 	return q
 }
 
-// relay forwards server messages to the client until the server is released, lost or stopped.
+// relay reads server messages, matches them to the request queue and stages the responses for the
+// writer goroutine. It never writes to the client itself, so a slow client blocks the bounded stage
+// (and through it this loop) instead of stalling the bookkeeping other goroutines need the lock for.
 func (s *Session) relay(c *pool.Conn, stop <-chan struct{}, done chan<- struct{}) {
 	defer close(done)
 	msgs := c.Msgs()
 	for {
 		var out []protocol.Message
 		var rfq bool
+		var completed int
 		select {
 		case <-stop:
 			return
 		case <-s.poke:
 			s.mu.Lock()
-			out, rfq = s.takeSynthLocked(nil)
+			out, rfq, completed = s.takeSynthLocked(nil)
 		case m, ok := <-msgs:
 			if !ok {
 				s.serverLost(c)
 				return
 			}
 			s.mu.Lock()
-			out, rfq = s.processLocked(c, m)
+			out, rfq, completed = s.processLocked(c, m)
 		}
 		detach := rfq && s.canDetachLocked()
 		if detach {
 			s.backend = nil
 			s.lastUsed = time.Now()
 		}
+		// Release pipeline slots while still holding the lock, together with the detach decision,
+		// so a client woken by a freed slot always observes the published backend/queue state.
+		if completed > 0 {
+			s.gate.ReleaseN(completed)
+		}
 		s.mu.Unlock()
 
-		err := s.writeOut(out, detach || len(msgs) == 0)
+		for _, m := range out {
+			if !s.stage.Push(m) {
+				s.clientLost()
+				return
+			}
+		}
 		if detach {
-			// The server is idle and detached, so it goes back to the pool even if the client is gone.
+			// All responses are staged in order; the idle server can return to the pool at once.
 			s.pool.Release(c)
-		}
-		if err != nil {
-			s.clientLost()
-			return
-		}
-		if detach {
 			return
 		}
 	}
 }
 
-// writeOut writes server messages to the client from the relay.
-func (s *Session) writeOut(out []protocol.Message, flush bool) error {
-	for _, m := range out {
-		if err := s.wr.WriteRaw(m); err != nil {
-			return err
-		}
+// writeLoop drains the response stage to the client for the whole life of the session.
+func (s *Session) writeLoop() {
+	defer close(s.writeDone)
+	if err := s.stage.drain(); err != nil {
+		s.clientLost()
 	}
-	if flush {
-		return s.wr.Flush()
-	}
-	return nil
 }
 
 func (s *Session) canDetachLocked() bool {
@@ -530,23 +653,27 @@ func (s *Session) popLocked() pending {
 }
 
 // takeSynthLocked appends the made-up responses at the head of the queue to out.
-func (s *Session) takeSynthLocked(out []protocol.Message) ([]protocol.Message, bool) {
+// It returns the messages, whether a ReadyForQuery is owed, and how many queued requests completed.
+func (s *Session) takeSynthLocked(out []protocol.Message) ([]protocol.Message, bool, int) {
 	rfq := false
+	completed := 0
 	for len(s.queue) > 0 && s.queue[0].kind == kSynth {
 		p := s.popLocked()
+		completed++
 		out = append(out, p.msgs...)
 		if p.rfq {
 			out = append(out, protocol.ReadyForQuery(s.txStatus))
 			rfq = true
 		}
 	}
-	return out, rfq
+	return out, rfq, completed
 }
 
 // processLocked matches one server message to the request queue.
-// It returns the messages to send to the client, and reports if a ReadyForQuery went out.
-func (s *Session) processLocked(c *pool.Conn, m protocol.Message) ([]protocol.Message, bool) {
-	out, rfq := s.takeSynthLocked(nil)
+// It returns the messages to send to the client, whether a ReadyForQuery went out, and the number
+// of queued requests that this message completed.
+func (s *Session) processLocked(c *pool.Conn, m protocol.Message) ([]protocol.Message, bool, int) {
+	out, rfq, completed := s.takeSynthLocked(nil)
 	var head *pending
 	if len(s.queue) > 0 {
 		head = &s.queue[0]
@@ -563,6 +690,7 @@ func (s *Session) processLocked(c *pool.Conn, m protocol.Message) ([]protocol.Me
 		fromClient := true
 		for len(s.queue) > 0 {
 			p := s.popLocked()
+			completed++
 			if p.kind == kSync {
 				fromClient = !p.swallow
 				break
@@ -583,6 +711,7 @@ func (s *Session) processLocked(c *pool.Conn, m protocol.Message) ([]protocol.Me
 				if p := s.popLocked(); p.kind == kParse && p.stmt != "" {
 					delete(c.Prepared, p.stmt)
 				}
+				completed++
 			}
 			out = append(out, m)
 		case swallowing:
@@ -601,13 +730,17 @@ func (s *Session) processLocked(c *pool.Conn, m protocol.Message) ([]protocol.Me
 		}
 		if head != nil && completes(head.kind, m.Type) {
 			if p := s.popLocked(); p.swallow {
+				completed++
 				break
 			}
+			completed++
 		}
 		out = append(out, m)
 	}
-	out, synthRFQ := s.takeSynthLocked(out)
-	return out, rfq || synthRFQ
+	var synthRFQ bool
+	var synthDone int
+	out, synthRFQ, synthDone = s.takeSynthLocked(out)
+	return out, rfq || synthRFQ, completed + synthDone
 }
 
 // completes reports if a server message of type msgType is the last response to a request of kind k.
@@ -646,13 +779,15 @@ func (s *Session) serverLost(c *pool.Conn) {
 	s.mu.Lock()
 	s.backend = nil
 	s.mu.Unlock()
+	// Unblock a client goroutine parked on the pipeline gate. The failed server is destroyed and
+	// is never returned to the pool. The FATAL goes through the stage so ordering is preserved.
+	s.gate.Close()
 	s.pool.Destroy(c)
-	_ = s.wr.WriteRaw(protocol.ErrorMessage("FATAL", "08006", "pgmux: server connection lost"))
-	_ = s.wr.Flush()
+	s.stage.CloseAfter(protocol.ErrorMessage("FATAL", "08006", "pgmux: server connection lost"))
 	_ = s.conn.Close()
 }
 
-// clientLost closes the client connection, so that the client goroutine stops and cleans up.
+// clientLost closes the client connection, so the client goroutine stops and cleans up.
 func (s *Session) clientLost() { _ = s.conn.Close() }
 
 // stopRelay stops the relay and waits for it to exit.
@@ -669,51 +804,63 @@ func (s *Session) stopRelay() {
 
 // finish returns or closes the attached server after the client leaves.
 func (s *Session) finish() {
+	// Wake any goroutine parked on backpressure first, so a blocked client cannot keep the
+	// session alive past shutdown.
+	s.gate.Close()
 	s.stopRelay()
 	s.mu.Lock()
 	c := s.backend
+	// Only a connection that reached idle with no request in flight and no open batch is reusable.
+	// Anything else (open transaction, interrupted pipeline) is destroyed, never returned to the pool.
 	idle := len(s.queue) == 0 && !s.inBatch && s.txStatus == 'I'
 	s.backend = nil
 	s.mu.Unlock()
-	if c == nil {
-		return
-	}
-	if !idle {
-		// The client left in the middle of a transaction or request. Closing the server rolls it back.
-		s.pool.Destroy(c)
-		return
-	}
-	if !s.txMode {
-		if q := s.pool.Settings().ResetQuery; q != "" {
-			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-			err := c.Exec(ctx, q)
-			cancel()
-			if err != nil {
-				s.log.Warn("reset query failed", "err", err)
-				s.pool.Destroy(c)
-				return
+	if c != nil {
+		if !idle {
+			// The client left in the middle of a transaction or request. Closing the server rolls it back.
+			s.pool.Destroy(c)
+		} else if !s.txMode {
+			if q := s.pool.Settings().ResetQuery; q != "" {
+				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+				err := c.Exec(ctx, q)
+				cancel()
+				if err != nil {
+					s.log.Warn("reset query failed", "err", err)
+					s.pool.Destroy(c)
+					c = nil
+				} else {
+					c.ResetState()
+				}
 			}
-			c.ResetState()
+			if c != nil {
+				s.pool.Release(c)
+			}
+		} else {
+			s.pool.Release(c)
 		}
 	}
-	s.pool.Release(c)
+	// Stop the writer goroutine. Any responses still staged belong to a client that is gone.
+	s.stage.Close()
+	<-s.writeDone
 }
 
 // closeIfIdle closes the client if no server is attached. It reports if it closed the client.
 func (s *Session) closeIfIdle() bool {
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	if s.backend != nil || len(s.queue) > 0 || s.inBatch {
+		s.mu.Unlock()
 		return false
 	}
 	select {
 	case <-s.relayDone:
 	default:
+		s.mu.Unlock()
 		return false
 	}
+	s.mu.Unlock()
 	_ = s.conn.SetWriteDeadline(time.Now().Add(time.Second))
-	_ = s.wr.WriteRaw(protocol.ErrorMessage("FATAL", "57P01", "pgmux is shutting down"))
-	_ = s.wr.Flush()
+	s.gate.Close()
+	s.stage.CloseAfter(protocol.ErrorMessage("FATAL", "57P01", "pgmux is shutting down"))
 	_ = s.conn.Close()
 	return true
 }

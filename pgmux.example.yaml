@@ -62,6 +62,13 @@ pool:
   health_check_period: 30s
   # Runs when a session-mode client disconnects. Empty turns it off.
   reset_query: DISCARD ALL
+  # Per-client backpressure. A client that pipelines more than this many requests without reading
+  # the responses blocks until the server catches up, so one client cannot grow pgmux's memory
+  # without limit. Other clients are not affected. 0 means the default (128).
+  max_client_pipeline: 128
+  # Maximum bytes of server responses that pgmux holds for one slow client before it stops reading
+  # more from the server. 0 means the default (1 MiB).
+  max_client_buffer_bytes: 1MB
 
 # Per-database overrides. The key is the database name that clients connect to. (No defaults.)
 databases:

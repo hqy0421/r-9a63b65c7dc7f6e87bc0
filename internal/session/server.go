@@ -225,6 +225,16 @@ func (srv *Server) startup(ctx context.Context, nc net.Conn) (*Session, error) {
 		return nil, fail("08006", "pgmux: cannot connect to server: "+err.Error())
 	}
 
+	limits := p.Settings()
+	pipelineLimit := limits.MaxClientPipeline
+	if pipelineLimit <= 0 {
+		pipelineLimit = config.DefaultMaxClientPipeline
+	}
+	bufferLimit := int(limits.MaxClientBufferBytes)
+	if bufferLimit <= 0 {
+		bufferLimit = config.DefaultMaxClientBufferBytes
+	}
+
 	s := &Session{
 		srv:       srv,
 		ctx:       ctx,
@@ -246,6 +256,21 @@ func (srv *Server) startup(ctx context.Context, nc net.Conn) (*Session, error) {
 		queries:      metrics.QueriesTotal.WithLabelValues(user, db),
 		transactions: metrics.TransactionsTotal.WithLabelValues(user, db),
 	}
+	s.gate = newGate(pipelineLimit)
+	// Before the client goroutine parks on a full gate, flush what it already wrote to the server
+	// so those requests can complete and free slots. Without this, a fully buffered pipeline would
+	// deadlock: the gate would stay full while the server never received a single query.
+	bpGate := metrics.BackpressureTotal.WithLabelValues(user, db, "gate")
+	s.gate.onWait = func() {
+		bpGate.Inc()
+		s.flushBackend()
+	}
+	s.stage = newStage(bufferLimit, s.wr.WriteRaw, s.wr.Flush)
+	s.stage.onWait = func() {
+		metrics.BackpressureTotal.WithLabelValues(user, db, "stage").Inc()
+	}
+	s.writeDone = make(chan struct{})
+	go s.writeLoop()
 	// A client expects the server defaults for tracked parameters that it did not set.
 	// Without this, a value that another client SET on the server would leak to this client.
 	for name, v := range serverParams {

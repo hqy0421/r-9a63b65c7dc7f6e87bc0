@@ -66,6 +66,14 @@ var (
 		Name:      "session_feature_warnings_total",
 		Help:      "Statements that use session state in transaction mode.",
 	}, []string{"feature"})
+
+	// BackpressureTotal counts the times a client had to wait: "gate" when it had more requests in
+	// flight than max_client_pipeline, "stage" when a slow client made the response buffer fill.
+	BackpressureTotal = prometheus.NewCounterVec(prometheus.CounterOpts{
+		Namespace: "pgmux",
+		Name:      "backpressure_total",
+		Help:      "Times a client was throttled by the per-session pipeline or buffer limit.",
+	}, []string{"user", "database", "reason"})
 )
 
 // PoolStat is a snapshot of one pool for the pool gauges.
@@ -128,6 +136,7 @@ func init() {
 	Registry.MustRegister(pc,
 		AcquireWait, QueriesTotal, TransactionsTotal, ErrorsTotal,
 		ClientConnectionsTotal, ServerConnectionsTotal, SessionFeatureWarnings,
+		BackpressureTotal,
 		collectors.NewGoCollector(),
 		collectors.NewProcessCollector(collectors.ProcessCollectorOpts{}),
 	)

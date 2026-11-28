@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
+	"strings"
 	"time"
 
 	"gopkg.in/yaml.v3"
@@ -15,6 +17,15 @@ import (
 const (
 	ModeSession     = "session"
 	ModeTransaction = "transaction"
+)
+
+// Per-client backpressure defaults. They bound the work and the buffered responses of one client,
+// so a single pipelining client cannot exhaust the pooler's memory while other clients keep running.
+const (
+	// DefaultMaxClientPipeline is the default number of in-flight requests per client.
+	DefaultMaxClientPipeline = 128
+	// DefaultMaxClientBufferBytes is the default size, in bytes, of the response buffer per client.
+	DefaultMaxClientBufferBytes = 1 << 20 // 1 MiB
 )
 
 // Duration is a time.Duration that YAML reads from strings such as "30s".
@@ -32,6 +43,71 @@ func (d *Duration) UnmarshalYAML(n *yaml.Node) error {
 
 // MarshalYAML writes the duration as a string.
 func (d Duration) MarshalYAML() (any, error) { return d.String(), nil }
+
+// ByteSize is a size in bytes that YAML reads from a plain integer ("4096") or a human-readable
+// string such as "64KB", "1MB" or "2GB". Suffixed values use binary units (1KB = 1024 bytes); an
+// optional trailing "B" is accepted ("1MiB" and "1MB" are both 1048576 bytes).
+type ByteSize int64
+
+// UnmarshalYAML parses an integer or a size with a unit suffix.
+func (s *ByteSize) UnmarshalYAML(n *yaml.Node) error {
+	var raw string
+	switch n.Kind {
+	case yaml.ScalarNode:
+		raw = n.Value
+	default:
+		return fmt.Errorf("line %d: size must be a scalar", n.Line)
+	}
+	v, err := parseByteSize(raw)
+	if err != nil {
+		return fmt.Errorf("line %d: %w", n.Line, err)
+	}
+	*s = ByteSize(v)
+	return nil
+}
+
+// MarshalYAML writes the size as a plain byte count.
+func (s ByteSize) MarshalYAML() (any, error) { return int64(s), nil }
+
+// parseByteSize parses a byte count, with optional binary unit suffixes.
+func parseByteSize(raw string) (int64, error) {
+	text := strings.TrimSpace(raw)
+	if text == "" {
+		return 0, errors.New("empty size")
+	}
+	// Split the numeric prefix (an optional sign followed by digits) from the optional unit suffix.
+	i := 0
+	if i < len(text) && (text[i] == '+' || text[i] == '-') {
+		i++
+	}
+	start := i
+	for i < len(text) && text[i] >= '0' && text[i] <= '9' {
+		i++
+	}
+	if i == start {
+		return 0, fmt.Errorf("invalid size %q", raw)
+	}
+	num, err := strconv.ParseInt(text[:i], 10, 64)
+	if err != nil {
+		return 0, fmt.Errorf("invalid size %q", raw)
+	}
+	unit := strings.ToUpper(strings.TrimSpace(text[i:]))
+	mult := int64(1)
+	switch unit {
+	case "", "B":
+	case "K", "KB", "KIB":
+		mult = 1 << 10
+	case "M", "MB", "MIB":
+		mult = 1 << 20
+	case "G", "GB", "GIB":
+		mult = 1 << 30
+	case "T", "TB", "TIB":
+		mult = 1 << 40
+	default:
+		return 0, fmt.Errorf("unknown size unit %q", unit)
+	}
+	return num * mult, nil
+}
 
 // Config is the complete pgmux configuration.
 type Config struct {
@@ -90,6 +166,11 @@ type Pool struct {
 	QueryWaitTimeout  Duration `yaml:"query_wait_timeout"`
 	HealthCheckPeriod Duration `yaml:"health_check_period"`
 	ResetQuery        string   `yaml:"reset_query"`
+	// MaxClientPipeline bounds the requests of one client that wait for a server response.
+	// 0 uses the built-in default. A pipelining client blocks on backpressure past this many.
+	MaxClientPipeline int `yaml:"max_client_pipeline"`
+	// MaxClientBufferBytes bounds the server responses staged for one slow client, in bytes. 0 uses the default.
+	MaxClientBufferBytes ByteSize `yaml:"max_client_buffer_bytes"`
 }
 
 // Database overrides pool settings for one database name.
@@ -125,12 +206,14 @@ func Default() *Config {
 			AuthDBName: "postgres",
 		},
 		Pool: Pool{
-			DefaultSize:       20,
-			IdleTimeout:       Duration{10 * time.Minute},
-			MaxLifetime:       Duration{time.Hour},
-			QueryWaitTimeout:  Duration{30 * time.Second},
-			HealthCheckPeriod: Duration{30 * time.Second},
-			ResetQuery:        "DISCARD ALL",
+			DefaultSize:          20,
+			IdleTimeout:          Duration{10 * time.Minute},
+			MaxLifetime:          Duration{time.Hour},
+			QueryWaitTimeout:     Duration{30 * time.Second},
+			HealthCheckPeriod:    Duration{30 * time.Second},
+			ResetQuery:           "DISCARD ALL",
+			MaxClientPipeline:    DefaultMaxClientPipeline,
+			MaxClientBufferBytes: DefaultMaxClientBufferBytes,
 		},
 	}
 }
@@ -192,6 +275,12 @@ func (c *Config) Validate() error {
 	if c.Pool.MinSize < 0 || c.Pool.MinSize > c.Pool.DefaultSize {
 		errs = append(errs, errors.New("pool.min_size must be between 0 and pool.default_size"))
 	}
+	if c.Pool.MaxClientPipeline < 0 {
+		errs = append(errs, errors.New("pool.max_client_pipeline must not be negative"))
+	}
+	if c.Pool.MaxClientBufferBytes < 0 {
+		errs = append(errs, errors.New("pool.max_client_buffer_bytes must not be negative"))
+	}
 	for name, db := range c.Databases {
 		if db.PoolMode != "" && !validMode(db.PoolMode) {
 			errs = append(errs, fmt.Errorf("databases.%s.pool_mode %q is not valid", name, db.PoolMode))
@@ -227,20 +316,26 @@ type PoolSettings struct {
 	QueryWaitTimeout time.Duration
 	HealthCheck      time.Duration
 	ResetQuery       string
+	// MaxClientPipeline bounds one client's in-flight requests. 0 means the default.
+	MaxClientPipeline int
+	// MaxClientBufferBytes bounds the responses staged for one slow client. 0 means the default.
+	MaxClientBufferBytes ByteSize
 }
 
 // PoolFor merges the defaults with the overrides for database db.
 func (c *Config) PoolFor(db string) PoolSettings {
 	s := PoolSettings{
-		ServerDB:         db,
-		Mode:             c.PoolMode,
-		MaxSize:          c.Pool.DefaultSize,
-		MinSize:          c.Pool.MinSize,
-		IdleTimeout:      c.Pool.IdleTimeout.Duration,
-		MaxLifetime:      c.Pool.MaxLifetime.Duration,
-		QueryWaitTimeout: c.Pool.QueryWaitTimeout.Duration,
-		HealthCheck:      c.Pool.HealthCheckPeriod.Duration,
-		ResetQuery:       c.Pool.ResetQuery,
+		ServerDB:             db,
+		Mode:                 c.PoolMode,
+		MaxSize:              c.Pool.DefaultSize,
+		MinSize:              c.Pool.MinSize,
+		IdleTimeout:          c.Pool.IdleTimeout.Duration,
+		MaxLifetime:          c.Pool.MaxLifetime.Duration,
+		QueryWaitTimeout:     c.Pool.QueryWaitTimeout.Duration,
+		HealthCheck:          c.Pool.HealthCheckPeriod.Duration,
+		ResetQuery:           c.Pool.ResetQuery,
+		MaxClientPipeline:    c.Pool.MaxClientPipeline,
+		MaxClientBufferBytes: c.Pool.MaxClientBufferBytes,
 	}
 	if o, ok := c.Databases[db]; ok {
 		if o.DBName != "" {

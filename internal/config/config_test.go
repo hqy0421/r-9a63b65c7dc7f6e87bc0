@@ -4,6 +4,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"gopkg.in/yaml.v3"
 )
 
 func TestParseDefaults(t *testing.T) {
@@ -13,6 +15,68 @@ func TestParseDefaults(t *testing.T) {
 	}
 	if cfg.PoolMode != ModeTransaction || cfg.Pool.DefaultSize != 20 || cfg.Pool.QueryWaitTimeout.Duration != 30*time.Second {
 		t.Fatalf("defaults not applied: %+v", cfg)
+	}
+	if cfg.Pool.MaxClientPipeline != DefaultMaxClientPipeline || cfg.Pool.MaxClientBufferBytes != DefaultMaxClientBufferBytes {
+		t.Fatalf("backpressure defaults not applied: pipeline=%d buffer=%d", cfg.Pool.MaxClientPipeline, cfg.Pool.MaxClientBufferBytes)
+	}
+}
+
+func TestClientBackpressureSettings(t *testing.T) {
+	cfg, err := Parse([]byte(`
+auth: {method: trust}
+pool: {max_client_pipeline: 16, max_client_buffer_bytes: 64KB}
+`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := cfg.PoolFor("db")
+	if s.MaxClientPipeline != 16 || s.MaxClientBufferBytes != 64*1024 {
+		t.Fatalf("PoolFor did not carry backpressure settings: %+v", s)
+	}
+}
+
+func TestByteSizeParsing(t *testing.T) {
+	cases := map[string]int64{
+		"4096": 4096,
+		"1B":   1,
+		"1KB":  1 << 10,
+		"1KiB": 1 << 10,
+		"1MB":  1 << 20,
+		"2MB":  2 << 20,
+		"1GB":  1 << 30,
+		"1TB":  1 << 40,
+	}
+	for in, want := range cases {
+		var s ByteSize
+		if err := yamlUnmarshal(&s, in); err != nil {
+			t.Errorf("parse %q: %v", in, err)
+			continue
+		}
+		if int64(s) != want {
+			t.Errorf("parse %q = %d, want %d", in, s, want)
+		}
+	}
+	for _, bad := range []string{"abc", "1XB", "\"\""} {
+		var s ByteSize
+		if err := yamlUnmarshal(&s, bad); err == nil {
+			t.Errorf("parse %q: want error, got %d", bad, s)
+		}
+	}
+}
+
+func yamlUnmarshal(out *ByteSize, value string) error {
+	return yaml.Unmarshal([]byte(value), out)
+}
+
+func TestClientBackpressureValidation(t *testing.T) {
+	cases := map[string]string{
+		"auth: {method: trust}\npool: {max_client_pipeline: -1}":     "max_client_pipeline",
+		"auth: {method: trust}\npool: {max_client_buffer_bytes: -1}": "max_client_buffer_bytes",
+	}
+	for data, want := range cases {
+		if _, err := Parse([]byte(data)); err == nil || !strings.Contains(err.Error(), want) {
+			t.Errorf("Parse(%q) err = %v, want it to mention %q", data, err, want)
+		}
 	}
 }
 

@@ -33,6 +33,8 @@ pool:
   query_wait_timeout: 30s
   health_check_period: 30s
   reset_query: DISCARD ALL
+  max_client_pipeline: 128
+  max_client_buffer_bytes: 1MB
 
 databases:
   appdb:
